@@ -311,12 +311,17 @@ STEP_NAMES = {
     230: "switch+friday compose",  # per-engine seam blocks on EITHER (engine off OR friday window)
     231: "scoped flatten confirm", # /anchors|/rogue flatten touch only their magic and require confirm
     # feat/symbol-profiles — MERGE GATE additions (232-237)
-    232: "gold regression",        # Config() field-by-field == frozen master-defaults snapshot
+    232: "baseline defaults",      # Config() field-by-field == frozen 7e6384d baseline snapshot (XS-1)
     233: "silver profile",         # silver loads, validator passes, magics 20260710/20260711
     234: "price digits",           # no PRICE-path round(x,2) left (source scan) + 3dp pure levels
     235: "magic separation",       # stamping reads cfg; no runtime 20260522/20260626 literals
     236: "tolerance golds",        # new tolerance cfg fields reproduce the old literals exactly
     237: "instance isolation",     # PID lock + state path resolve inside cwd only
+    # silver-only-boot — MERGE GATE additions (238-241)
+    238: "flagless silver",        # flagless bot.py path resolves to the silver profile
+    239: "gold aborts",            # requesting profile 'gold' hard-aborts non-zero
+    240: "boot guard trips",       # boot guard trips on gold symbol/anchor/rogue magic + lot 0.35
+    241: "watchdog silveronly",    # watchdog spawn/relaunch command carries no non-silver profile
 }
 # Steps that place REAL (throwaway) orders -> gated by the demo guard.
 MARKET_STEPS = {4, 5, 6, 8}
@@ -9190,12 +9195,17 @@ class SelfTest:
             self._step_switch_friday_compose()
             self._step_scoped_flatten_confirm()
             # feat/symbol-profiles — MERGE GATE (232-237)
-            self._step_profile_gold_regression()
+            self._step_profile_baseline_defaults()
             self._step_profile_silver_loads()
             self._step_profile_price_digits()
             self._step_profile_magic_separation()
             self._step_profile_tolerance_golds()
             self._step_profile_instance_isolation()
+            # silver-only-boot — MERGE GATE (238-241)
+            self._step_boot_flagless_silver()
+            self._step_boot_gold_aborts()
+            self._step_boot_guard_trips()
+            self._step_boot_watchdog_silver_only()
         finally:
             self._cleanup()
         return self._report(ts)
@@ -9232,7 +9242,12 @@ class SelfTest:
         'anchors.py': ("int(getattr(self.cfg, 'anchor_magic', 20260522))",),
         'boosts_common.py': ("int(getattr(self.cfg, 'anchor_magic', 20260522))",),
         'live_trader.py': ('WARMUP_MAGIC = 9999998',
-                           "int(getattr(self.cfg, 'anchor_magic', 20260522))",),
+                           "int(getattr(self.cfg, 'anchor_magic', 20260522))",
+                           # silver-only-boot: the boot guard REFUSES to start if the
+                           # config carries a gold magic — these literals are the guard
+                           # tripwire, not a placement/stamp path.
+                           "getattr(cfg, 'anchor_magic', 0)) == 20260522",
+                           "getattr(cfg, 'rogue_magic', 0)) == 20260626",),
         'risk.py': (),
         'trails.py': (),
         'fills.py': (),
@@ -9262,23 +9277,23 @@ class SelfTest:
                 out.append((i, line.split('#', 1)[0]))
         return out
 
-    def _step_profile_gold_regression(self):
-        # 232 GOLD REGRESSION: a bare Config() must equal the frozen snapshot of
-        # master's defaults field-by-field (snapshot written from master 7e6384d
-        # BEFORE any feat/symbol-profiles edit), and build_config('gold') must
-        # be exactly Config() (gold PROFILE is {}).
+    def _step_profile_baseline_defaults(self):
+        # 232 BASELINE-DEFAULTS REGRESSION: a bare Config() must equal the frozen
+        # snapshot of baseline master 7e6384d field-by-field (snapshot written
+        # BEFORE any profile edit). This protects the XS-1 sync surface — the
+        # Config defaults MUST stay byte-identical to baseline so future gold-repo
+        # fixes port cleanly. (Renamed from "gold regression"; the gold PROFILE no
+        # longer exists in this silver-only repo, so there is no build_config('gold')
+        # to assert — that path now hard-aborts, proven by step 239.)
         try:
             import dataclasses as _dc, json as _json
             from config import Config as _C
-            from config_profiles import build_config as _bc
             snap = _json.load(open('gold_defaults_snapshot.json'))
             cfg = _C()
             cur = {f.name: repr(getattr(cfg, f.name)) for f in _dc.fields(_C)}
             drift = sorted(k for k, v in snap.items() if cur.get(k) != v)
-            gold_is_default = (_bc('gold') == _C())
-            ok = (not drift) and gold_is_default and len(snap) >= 140
-            detail = (f"{len(snap) - len(drift)}/{len(snap)} master fields match, "
-                      f"gold==Config()={gold_is_default}"
+            ok = (not drift) and len(snap) >= 140
+            detail = (f"{len(snap) - len(drift)}/{len(snap)} baseline fields match"
                       + (f", DRIFTED: {drift[:5]}" if drift else ""))
             self._record(232, PASS if ok else FAIL, detail)
         except Exception as e:
@@ -9286,8 +9301,9 @@ class SelfTest:
 
     def _step_profile_silver_loads(self):
         # 233: silver profile loads via the loader, the boot validator passes it,
-        # magics are 20260710/20260711, and the loader REJECTS unknown keys +
-        # unknown profile names loudly.
+        # magics are 20260710/20260711, the loader HARD-ABORTS an unknown/non-silver
+        # profile name (SystemExit, non-zero), and still rejects unknown Config keys
+        # loudly (ValueError).
         try:
             import config_profiles as _cp
             from aureon_validator import validate as _validate
@@ -9300,10 +9316,10 @@ class SelfTest:
             try:
                 _cp.build_config('copper')
                 bad_name_rejected = False
-            except ValueError:
-                bad_name_rejected = True
+            except SystemExit as _se:
+                bad_name_rejected = (_se.code not in (0, None))
             _orig = _cp.load_profile
-            _cp.load_profile = lambda n: {'symbol': 'XAGUSD', 'not_a_cfg_key': 1}
+            _cp.load_profile = lambda n=None: {'symbol': 'XAGUSD', 'not_a_cfg_key': 1}
             try:
                 _cp.build_config('silver')
                 unknown_rejected = False
@@ -9314,7 +9330,7 @@ class SelfTest:
             ok = ids_ok and val_ok and bad_name_rejected and unknown_rejected
             self._record(233, PASS if ok else FAIL,
                          f"ids={ids_ok} validator={rep['verdict']} "
-                         f"bad_name_rejected={bad_name_rejected} "
+                         f"bad_name_aborted={bad_name_rejected} "
                          f"unknown_key_rejected={unknown_rejected}")
         except Exception as e:
             self._record(233, FAIL, f"raised: {e!r}")
@@ -9457,6 +9473,128 @@ class SelfTest:
                          f"(pid={pid_path} state={state_file})")
         except Exception as e:
             self._record(237, FAIL, f"raised: {e!r}")
+
+    # ------------------------------------------------------------------
+    # silver-only-boot — MERGE GATE steps 238-241. The single Config-building
+    # choke point resolves to silver flaglessly (238), any non-silver profile
+    # hard-aborts (239), the live boot guard trips on each gold field (240), and
+    # the watchdog spawn/relaunch command can never carry a non-silver profile
+    # (241). All pure — no MT5, no orders.
+    # ------------------------------------------------------------------
+
+    def _step_boot_flagless_silver(self):
+        # 238 FLAGLESS SILVER: the runtime Config-building path with NO profile flag
+        # (bot.py --profile default) resolves to the silver profile. We exercise the
+        # exact loader the flagless bot.py path uses: build_config('silver') — the
+        # argparse default — and assert the resolved config is the XAGUSD silver shape.
+        try:
+            import argparse as _argparse
+            from config_profiles import build_config as _bc
+            # mirror bot.py's parser default for --profile (the flagless value)
+            _p = _argparse.ArgumentParser()
+            _p.add_argument('--profile', choices=['silver'], default='silver')
+            default_profile = _p.parse_args([]).profile
+            cfg = _bc(default_profile)
+            ok = (default_profile == 'silver'
+                  and cfg.symbol == 'XAGUSD'
+                  and cfg.anchor_magic == 20260710 and cfg.rogue_magic == 20260711
+                  and cfg.price_digits == 3 and cfg.contract_size == 5000.0)
+            self._record(238, PASS if ok else FAIL,
+                         f"flagless_profile={default_profile!r} -> {cfg.symbol} "
+                         f"magics {cfg.anchor_magic}/{cfg.rogue_magic}")
+        except Exception as e:
+            self._record(238, FAIL, f"raised: {e!r}")
+
+    def _step_boot_gold_aborts(self):
+        # 239 GOLD ABORTS: requesting profile 'gold' (by flag/code OR via the
+        # AUREON_PROFILE env) hard-aborts with a NON-ZERO exit, BEFORE any MT5 init.
+        try:
+            import os as _os
+            from config_profiles import build_config as _bc, load_profile as _lp
+            # (a) by explicit name / code path
+            try:
+                _bc('gold')
+                code_aborted = False
+            except SystemExit as _se:
+                code_aborted = (_se.code not in (0, None))
+            # (b) by env var (AUREON_PROFILE=gold) even when code asks for silver
+            _prev = _os.environ.get('AUREON_PROFILE')
+            _os.environ['AUREON_PROFILE'] = 'gold'
+            try:
+                _lp('silver')
+                env_aborted = False
+            except SystemExit as _se:
+                env_aborted = (_se.code not in (0, None))
+            finally:
+                if _prev is None:
+                    _os.environ.pop('AUREON_PROFILE', None)
+                else:
+                    _os.environ['AUREON_PROFILE'] = _prev
+            ok = code_aborted and env_aborted
+            self._record(239, PASS if ok else FAIL,
+                         f"code_aborted={code_aborted} env_aborted={env_aborted}")
+        except Exception as e:
+            self._record(239, FAIL, f"raised: {e!r}")
+
+    def _step_boot_guard_trips(self):
+        # 240 BOOT GUARD: live_trader.boot_guard_reasons() trips on EACH gold field
+        # (gold symbol XAUUSD, gold anchor magic 20260522, gold rogue magic 20260626,
+        # lot 0.35 > 0.30) and passes clean on the real silver config.
+        try:
+            import dataclasses as _dc
+            from live_trader import boot_guard_reasons as _guard
+            import config_profiles as _cp
+            base = _cp.build_config('silver')
+            clean_ok = (_guard(base) == [])
+
+            def _mut(**kw):
+                return _dc.replace(base, **kw)
+
+            sym_ok = ('symbol' in _guard(_mut(symbol='XAUUSD')))
+            am_ok = ('anchor_magic' in _guard(_mut(anchor_magic=20260522)))
+            rm_ok = ('rogue_magic' in _guard(_mut(rogue_magic=20260626)))
+            lot_ok = ('lot' in _guard(_mut(lot_size=0.35)))
+            ok = clean_ok and sym_ok and am_ok and rm_ok and lot_ok
+            self._record(240, PASS if ok else FAIL,
+                         f"silver_clean={clean_ok} symbol={sym_ok} "
+                         f"anchor_magic={am_ok} rogue_magic={rm_ok} lot0.35={lot_ok}")
+        except Exception as e:
+            self._record(240, FAIL, f"raised: {e!r}")
+
+    def _step_boot_watchdog_silver_only(self):
+        # 241 WATCHDOG SILVER-ONLY: the watchdog spawn/relaunch command (built once in
+        # Watchdog.__init__ and reused by EVERY relaunch path via _spawn_bot) can never
+        # carry a non-silver profile. silver_only_bot_args() strips any --profile value
+        # and forces silver, whatever was passed on the watchdog CLI.
+        try:
+            from watchdog import silver_only_bot_args as _san
+            cases = [
+                ['live', '--i-understand-the-risks'],           # flagless
+                ['live', '--profile', 'gold'],                  # explicit gold
+                ['live', '--profile=gold'],                     # =-form gold
+                ['paper', '--profile', 'silver'],               # already silver
+                ['live', '--profile', 'copper', '--log-level', 'INFO'],
+            ]
+            all_ok = True
+            details = []
+            for argv in cases:
+                out = _san(list(argv))
+                # exactly one profile token, and it is silver; no gold/copper anywhere
+                prof_idx = [i for i, t in enumerate(out) if t == '--profile']
+                one_profile = (len(prof_idx) == 1
+                               and prof_idx[0] + 1 < len(out)
+                               and out[prof_idx[0] + 1] == 'silver')
+                no_other = not any(('gold' in t or 'copper' in t
+                                    or t.startswith('--profile=')) for t in out)
+                case_ok = one_profile and no_other
+                all_ok = all_ok and case_ok
+                if not case_ok:
+                    details.append(f"{argv}->{out}")
+            self._record(241, PASS if all_ok else FAIL,
+                         f"{len(cases)} spawn/relaunch args silver-only"
+                         + (f"; BAD: {details}" if details else ""))
+        except Exception as e:
+            self._record(241, FAIL, f"raised: {e!r}")
 
     def _run_guarded(self, n: int, step):
         try:

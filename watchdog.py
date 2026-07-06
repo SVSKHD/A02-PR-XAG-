@@ -91,6 +91,49 @@ def relaunch_policy(exit_code, consecutive_selfrestarts,
             return 'stop_runaway'
         return 'relaunch'
     return 'stop'
+
+
+# silver-only-boot: every spawn / relaunch must invoke bot.py flaglessly (which now
+# resolves to silver) or with an explicit --profile silver. No path may forward any
+# other profile. BOOT_GUARD_EXIT_CODE mirrors live_trader.BOOT_GUARD_EXIT_CODE — the
+# bot's silver boot-guard abort. It is SAFE to relaunch (the guard trips BEFORE any
+# MT5 init, so no orders are placed) but pointless in a loop, so we cap it: three
+# non-zero exits within five minutes stops relaunching and logs CRITICAL.
+BOOT_GUARD_EXIT_CODE   = 3
+BOOT_ABORT_MAX_STRIKES = 3      # non-zero exits within the window before we give up
+BOOT_ABORT_WINDOW_S    = 300    # 5 minutes
+
+
+def silver_only_bot_args(bot_args):
+    """PURE: return bot_args with any --profile argument normalized to silver.
+    Strips '--profile <value>' and '--profile=<value>' (any value, silver or not),
+    then appends '--profile silver'. Guarantees no spawn/relaunch can ever forward a
+    non-silver profile to bot.py, even if one is passed on the watchdog CLI."""
+    out = []
+    skip_next = False
+    for tok in bot_args:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == '--profile':
+            skip_next = True          # also drop the following value token
+            continue
+        if tok.startswith('--profile='):
+            continue
+        out.append(tok)
+    out += ['--profile', 'silver']
+    return out
+
+
+def boot_abort_over_limit(strike_times, now, window_s=BOOT_ABORT_WINDOW_S,
+                          max_strikes=BOOT_ABORT_MAX_STRIKES):
+    """PURE: True when >= max_strikes bot boot-guard aborts fall within the last
+    window_s seconds (a config-corruption relaunch loop). Caller then STOPS
+    relaunching and logs CRITICAL rather than looping forever."""
+    recent = [t for t in strike_times if now - t <= window_s]
+    return len(recent) >= max_strikes
+
+
 ALLOWED_COMMANDS = {"status","restart","stop","flatten","pause",
                     "resume","today","help","start",
                     # v3.6.0 engine switches (runtime, no restart)
@@ -121,7 +164,10 @@ HELP_TEXT = """*AUREON v2 commands*
 
 class Watchdog:
     def __init__(self, bot_args, run_dir: str = "./run"):
-        self.bot_args = bot_args
+        # silver-only-boot: force silver on the spawn command. Every relaunch path
+        # re-uses self.bot_args via _spawn_bot(), so normalizing here makes the whole
+        # supervisor silver-only — no path can forward another profile to bot.py.
+        self.bot_args = silver_only_bot_args(bot_args)
         self.run_dir = run_dir
         os.makedirs(run_dir, exist_ok=True)
 
@@ -137,6 +183,7 @@ class Watchdog:
         self.restart_requested = False
         self.consecutive_crashes = 0
         self.consecutive_selfrestarts = 0    # consecutive exit-42 feed self-restarts
+        self._boot_abort_times: list = []    # timestamps of recent boot-guard aborts
         self.last_start_ts = 0.0
 
         # Auto-deploy (INFRA, default OFF). When ON, poll master, pull+validate,
@@ -619,6 +666,37 @@ class Watchdog:
                     # so the runaway cap includes this exit.
                     if exit_code == FEED_SELFRESTART_EXIT_CODE:
                         self.consecutive_selfrestarts += 1
+
+                    # silver-only-boot: a boot-guard abort (BOOT_GUARD_EXIT_CODE) is a
+                    # config-corruption stop, NOT a crash-loop risk — the guard trips
+                    # BEFORE any MT5 init, so a relaunch never places orders. Relaunch
+                    # is pointless in a loop though, so cap it: three such aborts within
+                    # five minutes stops relaunching and logs CRITICAL. Any OTHER non-42
+                    # exit keeps the strict stop-on-first policy below (crash safety).
+                    if exit_code == BOOT_GUARD_EXIT_CODE:
+                        now = time.time()
+                        self._boot_abort_times.append(now)
+                        self._boot_abort_times = [
+                            t for t in self._boot_abort_times
+                            if now - t <= BOOT_ABORT_WINDOW_S]
+                        if boot_abort_over_limit(self._boot_abort_times, now):
+                            self.tele.critical(
+                                f"🚨 *Bot boot-guard aborted "
+                                f"{len(self._boot_abort_times)}x in "
+                                f"{BOOT_ABORT_WINDOW_S // 60} min* (exit "
+                                f"{BOOT_GUARD_EXIT_CODE}) — the silver config is "
+                                f"corrupt/wrong. Watchdog STOPPING (no relaunch loop); "
+                                f"fix config_profiles/silver.py, then restart manually.")
+                            break
+                        self.tele.warn(
+                            f"⚠️ Bot exited {BOOT_GUARD_EXIT_CODE} (silver boot-guard "
+                            f"abort #{len(self._boot_abort_times)}, ran {runtime:.0f}s) — "
+                            f"relaunching in {FEED_RESTART_PAUSE_S}s. No orders were "
+                            f"placed (guard trips before MT5 init).")
+                        time.sleep(FEED_RESTART_PAUSE_S)
+                        self._spawn_bot()
+                        continue
+
                     action = relaunch_policy(exit_code, self.consecutive_selfrestarts)
 
                     if action == 'relaunch':
