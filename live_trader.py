@@ -1930,12 +1930,47 @@ class LiveTrader:
 # ============================================================================
 # Live entry point (moved from bot.py in v3.0.0; bot.py main() calls this).
 # ============================================================================
+# silver-only-boot: boot guard exit code — non-zero and distinct from the feed
+# self-restart code (42). The watchdog treats this code as a config-corruption
+# abort (safe to relaunch a bounded number of times; never a crash-loop).
+BOOT_GUARD_EXIT_CODE = 3
+
+
+def boot_guard_reasons(cfg):
+    """Belt-and-braces guard against a CORRUPTED or mis-scaled config reaching the
+    trade loop (not just flag misuse). Returns the list of tripped reasons; an empty
+    list means the config is the expected XAGUSD silver shape. Reasons use the stable
+    labels 'symbol' / 'anchor_magic' / 'rogue_magic' / 'lot'. PURE."""
+    reasons = []
+    if str(getattr(cfg, 'symbol', '')) != 'XAGUSD':
+        reasons.append('symbol')
+    if int(getattr(cfg, 'anchor_magic', 0)) == 20260522:   # the gold anchor magic
+        reasons.append('anchor_magic')
+    if int(getattr(cfg, 'rogue_magic', 0)) == 20260626:    # the gold rogue magic
+        reasons.append('rogue_magic')
+    if float(getattr(cfg, 'lot_size', 0.0)) > 0.30:
+        reasons.append('lot')
+    return reasons
+
+
 def run_live(cfg, paper: bool = True):
     """
     Live or paper trading. Connects to the already-running MT5 terminal
     on this machine (which must be logged into your broker account first).
     Delegates to LiveTrader for the full event loop.
     """
+    # silver-only-boot: refuse to start on a non-XAGUSD / gold-magic / oversized-lot
+    # config BEFORE any MT5 init. Belt-and-braces against config corruption, not just
+    # flag misuse — the profile loader already blocks a non-silver flag/env/code path.
+    _tripped = boot_guard_reasons(cfg)
+    if _tripped:
+        log.error(
+            f"🛑 BOOT GUARD: refusing to start — config is not the XAGUSD silver "
+            f"shape (tripped: {_tripped}; symbol={getattr(cfg, 'symbol', None)!r} "
+            f"anchor_magic={getattr(cfg, 'anchor_magic', None)} "
+            f"rogue_magic={getattr(cfg, 'rogue_magic', None)} "
+            f"lot_size={getattr(cfg, 'lot_size', None)}). This repo boots silver only.")
+        raise SystemExit(BOOT_GUARD_EXIT_CODE)
     from mt5_adapter import MT5Adapter  # late import: only the live path needs MT5
     adapter = MT5Adapter(getattr(cfg, 'symbol', 'XAUUSD'),  # hardening #7: probe the configured symbol
                          expected_offset_hours=getattr(cfg, 'EXPECTED_BROKER_OFFSET_HOURS', None))  # Tier-2 consistency

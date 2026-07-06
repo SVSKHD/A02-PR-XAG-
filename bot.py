@@ -95,29 +95,32 @@ def main():
     parser.add_argument('--date', default=None, metavar='YYYY-MM-DD|YYYY-MM',
                         help="dailyreport: the day (or whole month) to report on. "
                              "Default: today (UTC).")
-    parser.add_argument('--profile', choices=['gold', 'silver'], default='gold',
-                        help="Symbol profile (config_profiles/): 'gold' (XAUUSD, "
-                             "the Config defaults — byte-identical) or 'silver' "
-                             "(XAGUSD, measured scale). Applies to EVERY mode "
-                             "that builds a Config.")
+    parser.add_argument('--profile', choices=['silver'], default='silver',
+                        help="Symbol profile (config_profiles/): only 'silver' "
+                             "(XAGUSD, measured scale) is permitted — this is the "
+                             "silver-only repo. Applies to EVERY mode that builds a "
+                             "Config; running any subcommand with no flag resolves "
+                             "to silver. The loader hard-aborts any other profile.")
     parser.add_argument('--log-level', default='INFO')
     args = parser.parse_args()
 
     global log
     log = setup_logging(args.log_level)
 
-    # feat/symbol-profiles: cfg = Config(**PROFILE); gold's PROFILE is {} so the
-    # default is exactly Config(). Unknown profile keys abort loudly (loader rule).
+    # silver-only-boot: cfg = Config(**SILVER_PROFILE). The Config defaults stay
+    # byte-identical to baseline-master-7e6384d (XS-1 sync surface); silver values
+    # load ONLY via the config_profiles overlay. The loader HARD-ABORTS (before any
+    # MT5 init) if any profile other than 'silver' is requested by flag/env/code;
+    # a profile key that is not a real Config field still aborts loudly (ValueError).
     from config_profiles import build_config
     try:
         cfg = build_config(args.profile)
     except ValueError as e:
         log.error(f"🛑 profile load failed: {e}")
         sys.exit(1)
-    if args.profile != 'gold':
-        log.info(f"Symbol profile: {args.profile} → {cfg.symbol} "
-                 f"(magics {cfg.anchor_magic}/{cfg.rogue_magic}, "
-                 f"{cfg.price_digits}dp, contract {cfg.contract_size})")
+    log.info(f"Symbol profile: {args.profile} → {cfg.symbol} "
+             f"(magics {cfg.anchor_magic}/{cfg.rogue_magic}, "
+             f"{cfg.price_digits}dp, contract {cfg.contract_size})")
     if args.no_oco: cfg.no_oco = True
 
     if args.lot is not None: cfg.lot_size = args.lot
